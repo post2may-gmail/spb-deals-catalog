@@ -17,9 +17,10 @@ from urllib.parse import urlparse
 
 import bleach
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
@@ -553,7 +554,50 @@ def safe_json_ld(data: dict[str, Any] | list[Any]) -> str:
     )
 
 
-class BlockPrivatePathsMiddleware(BaseHTTPMiddleware):
+# Pure ASGI middleware (не BaseHTTPMiddleware).
+_SEARCH_CRAWLER_UA = re.compile(
+    r"(?:Googlebot|Google-InspectionTool|Storebot-Google|Googlebot-Image|"
+    r"AdsBot-Google|Bingbot|DuckDuckBot|Yandex(?:Bot|Images|Webmaster|Metrika)|"
+    r"Applebot|PetalBot|Mail\.RU_Bot)",
+    re.IGNORECASE,
+)
+
+
+def is_search_crawler(user_agent: str | None) -> bool:
+    """Поисковые боты: не режем rate limit (иначе sitemap/улицы не обходятся)."""
+    return bool(_SEARCH_CRAWLER_UA.search(user_agent or ""))
+
+
+class HeadSupportMiddleware:
+    """FastAPI @app.get не всегда регистрирует HEAD → 405; Googlebot шлёт HEAD.
+
+    Проксируем HEAD как GET и отбрасываем тело ответа.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method") != "HEAD":
+            await self.app(scope, receive, send)
+            return
+        scope = dict(scope)
+        scope["method"] = "GET"
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body":
+                if message.get("more_body"):
+                    return
+                await send(
+                    {"type": "http.response.body", "body": b"", "more_body": False}
+                )
+                return
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class BlockPrivatePathsMiddleware:
     """Не отдаём исходники и data/* по прямому URL."""
 
     _BLOCK_EXACT = {
@@ -580,53 +624,65 @@ class BlockPrivatePathsMiddleware(BaseHTTPMiddleware):
         "/data/deals.db.gz",
     }
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        path = (request.url.path or "/").lower()
-        # Точное /data или всё под /data/ — закрыто (в т.ч. deals.db.gz).
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = (scope.get("path") or "/").lower()
         if path == "/data" or path.startswith("/data/") or path in self._BLOCK_EXACT:
-            return Response(content="Not Found", status_code=404)
-        # /source.zip только при ENABLE_SOURCE_ZIP=1 (см. маршрут).
+            await Response(content="Not Found", status_code=404)(scope, receive, send)
+            return
         if path == "/source.zip":
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         if path.endswith(
             (".py", ".db", ".gz", ".csv", ".md", ".sqlite", ".sqlite3")
         ) and not path.startswith("/static/"):
-            return Response(content="Not Found", status_code=404)
-        return await call_next(request)
+            await Response(content="Not Found", status_code=404)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """CSP / XFO / XCTO / Referrer-Policy / HSTS на всех ответах."""
+class SecurityHeadersMiddleware:
+    """CSP / XCTO / Referrer-Policy / HSTS на всех ответах."""
 
     def __init__(self, app: ASGIApp) -> None:
-        super().__init__(app)
+        self.app = app
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        response = await call_next(request)
-        # Всегда перезаписываем CSP (не setdefault): иначе после редеплоя
-        # может «залипнуть» старый заголовок из предыдущего слоя ответа.
-        response.headers["Content-Security-Policy"] = _CSP
-        # X-Frame-Options: DENY ломает проверку/Вебвизор Метрики.
-        # Фреймы ограничиваем только CSP frame-ancestors (metrika/webvisor).
-        if "x-frame-options" in response.headers:
-            del response.headers["x-frame-options"]
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault(
-            "Permissions-Policy",
-            "camera=(), microphone=(), geolocation=()",
-        )
-        # HSTS только когда cookie/сессии рассчитаны на HTTPS (не локальный HTTP).
-        if sessions_https_only():
-            response.headers.setdefault(
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
-            )
-        return response
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Content-Security-Policy"] = _CSP
+                if "x-frame-options" in headers:
+                    del headers["x-frame-options"]
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault(
+                    "Referrer-Policy", "strict-origin-when-cross-origin"
+                )
+                headers.setdefault(
+                    "Permissions-Policy",
+                    "camera=(), microphone=(), geolocation=()",
+                )
+                if sessions_https_only():
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
 
 
-class HeavyRequestLimitMiddleware(BaseHTTPMiddleware):
-    """Общий лимит на тяжёлые read-only маршруты (каталог, улицы, API)."""
+class HeavyRequestLimitMiddleware:
+    """Лимит на каталог/улицы/API. Поисковые боты не ограничиваются."""
 
     def __init__(
         self,
@@ -635,19 +691,25 @@ class HeavyRequestLimitMiddleware(BaseHTTPMiddleware):
         max_calls: int = 90,
         window_sec: float = 60.0,
     ) -> None:
-        super().__init__(app)
+        self.app = app
         self.max_calls = max_calls
         self.window_sec = window_sec
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        path = request.url.path or "/"
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path") or "/"
+        headers = Headers(scope=scope)
         if (
             path.startswith("/static/")
             or path in {"/favicon.svg", "/favicon.ico", "/robots.txt"}
             or path == admin_base_url()
             or path.startswith(admin_base_url() + "/")
+            or is_search_crawler(headers.get("user-agent"))
         ):
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
         heavy = (
             path.startswith("/street/")
             or path.startswith("/catalog")
@@ -657,16 +719,18 @@ class HeavyRequestLimitMiddleware(BaseHTTPMiddleware):
             or path.startswith("/sitemaps/")
         )
         if heavy:
+            request = StarletteRequest(scope, receive)
             ip = client_ip(request)
             if rate_limit_exceeded(
                 f"heavy:{ip}",
                 max_calls=self.max_calls,
                 window_sec=self.window_sec,
             ):
-                return Response(
+                await Response(
                     content="Too Many Requests",
                     status_code=429,
                     media_type="text/plain; charset=utf-8",
                     headers={"Retry-After": "60"},
-                )
-        return await call_next(request)
+                )(scope, receive, send)
+                return
+        await self.app(scope, receive, send)

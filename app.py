@@ -6,6 +6,7 @@ import os
 import time
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from threading import Lock
 from typing import Any, AsyncIterator
@@ -32,6 +33,7 @@ from normalize import ALPHABET, street_letter
 from periods import Quarter
 from security import (
     BlockPrivatePathsMiddleware,
+    HeadSupportMiddleware,
     HeavyRequestLimitMiddleware,
     admin_base_path,
     admin_base_url,
@@ -80,14 +82,22 @@ def _sitemap_cached(key: str, builder) -> str:
     return body
 
 
+def _sitemap_lastmod() -> str:
+    return date.today().isoformat()
+
+
 def _urlset(entries: list[tuple[str, str]], request: Request) -> str:
+    lastmod = _sitemap_lastmod()
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
     ]
     for path, freq in entries:
         loc = xml_escape(abs_url(request, path))
-        parts.append(f"<url><loc>{loc}</loc><changefreq>{freq}</changefreq></url>")
+        parts.append(
+            f"<url><loc>{loc}</loc><lastmod>{lastmod}</lastmod>"
+            f"<changefreq>{freq}</changefreq></url>"
+        )
     parts.append("</urlset>")
     return "\n".join(parts)
 
@@ -207,6 +217,8 @@ def create_app() -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(HeavyRequestLimitMiddleware, max_calls=90, window_sec=60.0)
     app.add_middleware(BlockPrivatePathsMiddleware)
+    # Последним = внешний слой: чинит HEAD→GET до остальных middleware/роутов.
+    app.add_middleware(HeadSupportMiddleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(build_admin_router(TEMPLATES))
 
@@ -606,9 +618,11 @@ def create_app() -> FastAPI:
                 '<?xml version="1.0" encoding="UTF-8"?>',
                 '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
             ]
+            lastmod = _sitemap_lastmod()
             for loc in locs:
                 parts.append(
-                    f"<sitemap><loc>{xml_escape(loc)}</loc></sitemap>"
+                    f"<sitemap><loc>{xml_escape(loc)}</loc>"
+                    f"<lastmod>{lastmod}</lastmod></sitemap>"
                 )
             parts.append("</sitemapindex>")
             return "\n".join(parts)
